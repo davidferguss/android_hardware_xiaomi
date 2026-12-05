@@ -15,6 +15,11 @@
 #include <android-base/properties.h>
 #include <android-base/strings.h>
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
+using ::android::base::GetProperty;
 using ::android::base::SetProperty;
 
 namespace aidl::android::hardware::biometrics::fingerprint {
@@ -37,6 +42,35 @@ static const fingerprint_hal_t kModules[] = {
         {"goodix_fod"}, {"goodix_fod6"}, {"jiiov"},   {"silead"}, {"syna"},
 };
 
+/*
+ * Order in which the legacy HAL modules are probed.
+ *
+ * - ro.vendor.fingerprint.modules (comma separated, e.g. "goodix,fpc") replaces kModules.
+ *   Needed on devices that ship more than one sensor vendor with the same blobs, where
+ *   opening the wrong module may succeed (e.g. vili: fpc opens on Goodix units).
+ * - The module detected on a previous boot (persist.vendor.sys.fp.vendor) is tried first,
+ *   so the sensor is only probed on the first boot.
+ */
+std::vector<std::string> getModuleProbeOrder() {
+    std::vector<std::string> modules;
+
+    for (auto& m : ::android::base::Split(GetProperty("ro.vendor.fingerprint.modules", ""), ",")) {
+        m = ::android::base::Trim(m);
+        if (!m.empty()) modules.push_back(m);
+    }
+    if (modules.empty()) {
+        for (auto& [module] : kModules) modules.push_back(module);
+    }
+
+    const std::string detected = GetProperty("persist.vendor.sys.fp.vendor", "");
+    if (!detected.empty() && detected != "none") {
+        std::stable_partition(modules.begin(), modules.end(), [&](const std::string& m) {
+            return ::android::base::Split(m, ":")[0] == detected;
+        });
+    }
+    return modules;
+}
+
 }  // namespace
 
 static const uint16_t kVersion = HARDWARE_MODULE_API_VERSION(2, 1);
@@ -48,7 +82,7 @@ Fingerprint::Fingerprint(std::shared_ptr<FingerprintConfig> config) : mConfig(st
     if (mDevice) {
         ALOGI("fingerprint HAL already opened");
     } else {
-        for (auto& [module] : kModules) {
+        for (const auto& module : getModuleProbeOrder()) {
             std::string class_name;
             std::string class_module_id;
 
